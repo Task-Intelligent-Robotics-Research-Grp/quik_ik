@@ -5,16 +5,15 @@
  * @brief Implementation of QuikIKPlugin class
  * @copyright Copyright (c) 2026
  */
-#define DEBUG
-
 #include <quik_ik/quik_ik_parameters.hpp>
 #include <quik_ik/quik_ik_plugin.hpp>
-
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <moveit/robot_model/joint_model_group.hpp>
 #include <moveit/robot_state/robot_state.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
+
+#define DEBUG
 
 namespace quik_ik
 {
@@ -130,8 +129,8 @@ QuikIKPlugin::initialize(const rclcpp::Node::SharedPtr& node,
     const auto  jmg = robot_model_->getJointModelGroup(group_name);
     if (!jmg)
     {
-        RCLCPP_ERROR_STREAM(LOGGER,
-                            "failed to get joint model group " << group_name);
+        RCLCPP_ERROR_STREAM(LOGGER, "failed to get joint model group["
+                            << group_name << ']');
         return false;
     }
 
@@ -156,7 +155,7 @@ QuikIKPlugin::initialize(const rclcpp::Node::SharedPtr& node,
     double                      mu = 0.0;
     ssize_t                     joint_num = 0;
     const LinkModel*            child_link;
-    
+
     for (const auto joint : jmg->getJointModels())
     {
         child_link = joint->getChildLinkModel();
@@ -267,73 +266,6 @@ QuikIKPlugin::initialize(const rclcpp::Node::SharedPtr& node,
     return true;
 }
 
-QuikIKPlugin::dh_param_t
-QuikIKPlugin::computeDHParam(const Eigen::Vector3d& k,
-                             const Eigen::Vector3d& kp,
-                             const Eigen::Vector3d& ip, double mu,
-                             const Eigen::Isometry3d& T) const
-{
-    using namespace Eigen;
-    
-    const auto  t  = T.translation();  // Translation from parent to child link
-    const auto  kc = T.linear() * k;   // Transform into parent joint frame.
-    auto        ic = kp.cross(kc);     // Child link direction in parent frame.
-    auto        l  = ic.norm();
-    
-    dh_param_t  dh;
-    dh.alpha = std::asin(l);
-    
-    if (l < 0.01)  // Is 'kc' parallel to 'kp'?
-    {
-        ic = t - t.dot(kp) * kp;       // 'ic' is a vertical component of 't'.
-        l  = ic.norm();
-
-        if (l < 0.0001)                // Is 't' parallel to 'k'?
-            throw std::runtime_error("Invalid link structure: two adjacent axes are colinear.");
-
-        dh.d  = -mu;
-        dh.mu = -t.dot(kc);
-    }
-    else
-    {
-        const auto c = kp.dot(kc);
-        Matrix2d   A;
-        A << 1.0, -c, -c, 1.0;
-        Vector2d   b(kp.dot(t), -kc.dot(t));
-        const auto x = A.colPivHouseholderQr().solve(b);
-        dh.d  = x(0) - mu;
-        dh.mu = x(1);
-    }
-
-    ic /= l;
-    dh.a = ic.dot(t);
-
-    if (ip.dot(ip) < 0.01)              // Is 'kp' the first active joint?
-    {
-        dh.theta0 = 0.0;
-        dh.U.linear().col(0) = ic;
-    }
-    else
-    {
-        dh.theta0 = std::acos(ip.dot(ic));
-        dh.U.linear().col(0) = ip;
-    }
-
-    dh.U.linear().col(1) = kp.cross(dh.U.linear().col(0));
-    dh.U.linear().col(2) = kp;
-    dh.U.translation()   = mu * kp;
-
-  // Transfrom child link direction into child joint frame.
-    dh.ip = T.linear().transpose() * ic;
-#if defined(DEBUG)
-    std::cerr << "  kp=" << kp.transpose() << ", ip=" << ip.transpose()
-              << ",\n  kc=" << kc.transpose() << ", ic="  <<  ic.transpose()
-              << ",\n  t=" << t.transpose()
-              << std::endl;
-#endif
-    return dh;
-}
-
 bool
 QuikIKPlugin::getPositionFK(const std::vector<std::string>& link_names,
                                   const std::vector<double>& joint_angles,
@@ -342,99 +274,6 @@ QuikIKPlugin::getPositionFK(const std::vector<std::string>& link_names,
     RCLCPP_WARN_STREAM(LOGGER, "### BEGIN: getPositionFK()");
 
     return false;
-}
-
-bool
-QuikIKPlugin::getPositionFKQuik(const std::vector<std::string>& link_names,
-                                const std::vector<double>& joint_angles,
-                                std::vector<pose_t>& poses) const
-{
-    using namespace Eigen;
-    
-    RCLCPP_WARN_STREAM(LOGGER, "### BEGIN: getPositionFKQuik() [base_frame="
-                       << getBaseFrame() << ']');
-
-    if (!robot_)
-    {
-        RCLCPP_ERROR_STREAM(LOGGER, "kinematics not active");
-        return false;
-    }
-
-    Matrix<double, Dynamic, 4> T(4*(robot_->dof + 1), 4);
-    robot_->FK(Map<const VectorXd>(joint_angles.data(),
-                                   ssize_t(joint_angles.size())), T);
-
-    poses.clear();
-    for (const auto& link_name : link_names)
-    {
-        const auto idx = std::find(link_names_.cbegin(), link_names_.cend(),
-                                   link_name) - link_names_.cbegin();
-        if (size_t(idx) >= link_names.size())
-        {
-            RCLCPP_ERROR_STREAM(LOGGER, "getPositionFK(): unknown link name["
-                                << link_name);
-            return false;
-        }
-
-        const auto  Tdh = T.template middleRows<4>(4*idx);
-        const auto& S   = S_[size_t(idx)];
-#if defined(DEBUG)
-        // std::cerr << "### [" << idx << "] link_name=" << link_name
-        //           << "\n -- Tdh --\n" << Tdh
-        //           << "\n -- S --\n" << S.matrix()
-        //           << std::endl;
-#endif
-        Vector4d orientation;
-        Vector3d position;
-        quik::geometry::hgt2quatpos((Tdh * S.inverse()).matrix(),
-                                    orientation, position);
-
-        pose_t pose;
-        pose.position.x    = position.x();
-        pose.position.y    = position.y();
-        pose.position.z    = position.z();
-        pose.orientation.x = orientation.x();
-        pose.orientation.y = orientation.y();
-        pose.orientation.z = orientation.z();
-        pose.orientation.w = orientation.w();
-        poses.push_back(pose);
-#if defined(DEBUG)
-        std::cerr << " " << link_name << ": " << pose << std::endl;
-#endif
-    }
-
-    return true;
-}
-
-bool
-QuikIKPlugin::getPositionFKMoveIt(const std::vector<std::string>& link_names,
-                                  const std::vector<double>& joint_angles,
-                                  std::vector<pose_t>& poses) const
-{
-    RCLCPP_WARN_STREAM(LOGGER, "### BEGIN: getPositionFKMoveIt()");
-
-  // Set joint angles to the robot state
-    robot_state_t robot_state(robot_model_);
-    robot_state.setToDefaultValues();
-    robot_state.setJointGroupPositions(group_name_, joint_angles);
-
-  // Get transform from root to base_link of the group.
-    const auto  Tb0 = robot_state.getGlobalLinkTransform(getBaseFrame())
-                                 .inverse();
-
-  // Get pose for each link
-    poses.clear();
-    for (const auto& link_name : link_names)
-    {
-        const auto pose = tf2::toMsg(Tb0 * robot_state.getGlobalLinkTransform(
-                                               link_name));
-        poses.push_back(pose);
-#if defined(DEBUG)
-        std::cerr << "  " << link_name << ": " << pose << std::endl;
-#endif
-    }
-
-    return true;
 }
 
 bool
@@ -667,6 +506,166 @@ QuikIKPlugin::searchPositionIK(const std::vector<pose_t>& ik_poses,
                             error_code,
                             options,
                             context_state);
+}
+
+QuikIKPlugin::dh_param_t
+QuikIKPlugin::computeDHParam(const Eigen::Vector3d& k,
+                             const Eigen::Vector3d& kp,
+                             const Eigen::Vector3d& ip, double mu,
+                             const Eigen::Isometry3d& T) const
+{
+    using namespace Eigen;
+
+    const auto  t  = T.translation();  // Translation from parent to child link
+    const auto  kc = T.linear() * k;   // Transform into parent joint frame.
+    auto        ic = kp.cross(kc);     // Child link direction in parent frame.
+    auto        l  = ic.norm();
+
+    dh_param_t  dh;
+    dh.alpha = std::asin(l);
+
+    if (l < 0.01)  // Is 'kc' parallel to 'kp'?
+    {
+        ic = t - t.dot(kp) * kp;       // 'ic' is a vertical component of 't'.
+        l  = ic.norm();
+
+        if (l < 0.0001)                // Is 't' parallel to 'k'?
+            throw std::runtime_error("Invalid link structure: two adjacent axes are colinear.");
+
+        dh.d  = -mu;
+        dh.mu = -t.dot(kc);
+    }
+    else
+    {
+        const auto c = kp.dot(kc);
+        Matrix2d   A;
+        A << 1.0, -c, -c, 1.0;
+        Vector2d   b(kp.dot(t), -kc.dot(t));
+        const auto x = A.colPivHouseholderQr().solve(b);
+        dh.d  = x(0) - mu;
+        dh.mu = x(1);
+    }
+
+    ic /= l;
+    dh.a = ic.dot(t);
+
+    if (ip.dot(ip) < 0.01)              // Is 'kp' the first active joint?
+    {
+        dh.theta0 = 0.0;
+        dh.U.linear().col(0) = ic;
+    }
+    else
+    {
+        dh.theta0 = std::acos(ip.dot(ic));
+        dh.U.linear().col(0) = ip;
+    }
+
+    dh.U.linear().col(1) = kp.cross(dh.U.linear().col(0));
+    dh.U.linear().col(2) = kp;
+    dh.U.translation()   = mu * kp;
+
+  // Transfrom child link direction into child joint frame.
+    dh.ip = T.linear().transpose() * ic;
+#if defined(DEBUG)
+    std::cerr << "  kp=" << kp.transpose() << ", ip=" << ip.transpose()
+              << ",\n  kc=" << kc.transpose() << ", ic="  <<  ic.transpose()
+              << ",\n  t=" << t.transpose()
+              << std::endl;
+#endif
+    return dh;
+}
+
+bool
+QuikIKPlugin::getPositionFKQuik(const std::vector<std::string>& link_names,
+                                const std::vector<double>& joint_angles,
+                                std::vector<pose_t>& poses) const
+{
+    using namespace Eigen;
+
+    RCLCPP_WARN_STREAM(LOGGER, "### BEGIN: getPositionFKQuik() [base_frame="
+                       << getBaseFrame() << ']');
+
+    if (!robot_)
+    {
+        RCLCPP_ERROR_STREAM(LOGGER, "kinematics not active");
+        return false;
+    }
+
+    Matrix<double, Dynamic, 4> T(4*(robot_->dof + 1), 4);
+    robot_->FK(Map<const VectorXd>(joint_angles.data(),
+                                   ssize_t(joint_angles.size())), T);
+
+    poses.clear();
+    for (const auto& link_name : link_names)
+    {
+        const auto idx = std::find(link_names_.cbegin(), link_names_.cend(),
+                                   link_name) - link_names_.cbegin();
+        if (size_t(idx) >= link_names.size())
+        {
+            RCLCPP_ERROR_STREAM(LOGGER, "getPositionFK(): unknown link name["
+                                << link_name);
+            return false;
+        }
+
+        const auto  Tdh = T.template middleRows<4>(4*idx);
+        const auto& S   = S_[size_t(idx)];
+#if defined(DEBUG)
+        // std::cerr << "### [" << idx << "] link_name=" << link_name
+        //           << "\n -- Tdh --\n" << Tdh
+        //           << "\n -- S --\n" << S.matrix()
+        //           << std::endl;
+#endif
+        Vector4d orientation;
+        Vector3d position;
+        quik::geometry::hgt2quatpos((Tdh * S.inverse()).matrix(),
+                                    orientation, position);
+
+        pose_t pose;
+        pose.position.x    = position.x();
+        pose.position.y    = position.y();
+        pose.position.z    = position.z();
+        pose.orientation.x = orientation.x();
+        pose.orientation.y = orientation.y();
+        pose.orientation.z = orientation.z();
+        pose.orientation.w = orientation.w();
+        poses.push_back(pose);
+#if defined(DEBUG)
+        std::cerr << " " << link_name << ": " << pose << std::endl;
+#endif
+    }
+
+    return true;
+}
+
+bool
+QuikIKPlugin::getPositionFKMoveIt(const std::vector<std::string>& link_names,
+                                  const std::vector<double>& joint_angles,
+                                  std::vector<pose_t>& poses) const
+{
+    RCLCPP_WARN_STREAM(LOGGER, "### BEGIN: getPositionFKMoveIt()");
+
+  // Set joint angles to the robot state
+    robot_state_t robot_state(robot_model_);
+    robot_state.setToDefaultValues();
+    robot_state.setJointGroupPositions(group_name_, joint_angles);
+
+  // Get transform from root to base_link of the group.
+    const auto  Tb0 = robot_state.getGlobalLinkTransform(getBaseFrame())
+                                 .inverse();
+
+  // Get pose for each link
+    poses.clear();
+    for (const auto& link_name : link_names)
+    {
+        const auto pose = tf2::toMsg(Tb0 * robot_state.getGlobalLinkTransform(
+                                               link_name));
+        poses.push_back(pose);
+#if defined(DEBUG)
+        std::cerr << "  " << link_name << ": " << pose << std::endl;
+#endif
+    }
+
+    return true;
 }
 
 bool
