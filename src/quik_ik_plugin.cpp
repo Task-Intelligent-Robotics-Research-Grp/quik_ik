@@ -13,7 +13,7 @@
 #include <moveit/robot_state/robot_state.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
-#define DEBUG
+//#define DEBUG
 
 namespace quik_ik
 {
@@ -516,47 +516,55 @@ QuikIKPlugin::computeDHParam(const Eigen::Vector3d& k,
 {
     using namespace Eigen;
 
-    const auto  t  = T.translation();  // Translation from parent to child link
-    const auto  kc = T.linear() * k;   // Transform into parent joint frame.
-    auto        ic = kp.cross(kc);     // Child link direction in parent frame.
-    auto        l  = ic.norm();
+    const auto t  = T.translation();    // Trans. from parent to child link
+    const auto kc = T.linear() * k;     // Child axis w.r.t. parent joint frame
 
-    dh_param_t  dh;
-    dh.alpha = std::asin(l);
+  // Compute a distance from URDF origin to the foot of the link on the parent
+  // axis, x(0), as well as a distance between origins of URDF and DH
+  // on the child axis, x(1).
+    const auto c = kp.dot(kc);
+    const auto params = param_listener_->get_params();
+    const auto w = params.dh_epsilon
+                 * std::exp(-params.dh_beta*(1.0 - c)*(1.0 + c));
+    Matrix2d   A;
+    A << 1.0 + w, -c, -c, 1.0 + w;
+    Vector2d   b(kp.dot(t), -kc.dot(t));
+    const auto x = A.colPivHouseholderQr().solve(b);
 
-    if (l < 0.01)  // Is 'kc' parallel to 'kp'?
+  // Compute DH translation offsets, d and mu, along parent and child axes.
+    dh_param_t dh;
+    dh.d  = x(0) - mu;             // Offset to the foot of the link
+    dh.mu = x(1);                  // Offset to the DH origin on the child axis
+
+  // Compute DH rotation offset, alpha, around the link.
+    Vector3d   ic = kp.cross(kc);  // Child link vector in the parent frame
+    auto       l  = ic.norm();     // Length of the child link
+    dh.alpha = std::asin(l);       // Rotation offset around the link
+
+  // If parent and child axes are almost parallel, recompute child link vector
+  // and its length.
+    if (l < 0.01)                  // Is 'kc' almost parallel to 'kp'?
     {
-        ic = t - t.dot(kp) * kp;       // 'ic' is a vertical component of 't'.
+        ic = t - x(0)*kp + x(1)*kc;
         l  = ic.norm();
 
-        if (l < 0.0001)                // Is 't' parallel to 'k'?
+        if (l < 0.0001)            // Is 't' parallel to 'ic'?
             throw std::runtime_error("Invalid link structure: two adjacent axes are colinear.");
-
-        dh.d  = -mu;
-        dh.mu = -t.dot(kc);
-    }
-    else
-    {
-        const auto c = kp.dot(kc);
-        Matrix2d   A;
-        A << 1.0, -c, -c, 1.0;
-        Vector2d   b(kp.dot(t), -kc.dot(t));
-        const auto x = A.colPivHouseholderQr().solve(b);
-        dh.d  = x(0) - mu;
-        dh.mu = x(1);
     }
 
-    ic /= l;
-    dh.a = ic.dot(t);
+  // Compute DH translation offset, a, along the link.
+    ic /= l;                       // X-axis of DH frame
+    dh.a = ic.dot(t);              // Offset to the child DH origin
 
-    if (ip.dot(ip) < 0.01)              // Is 'kp' the first active joint?
+  // Compute DH rotation offset, theta0, around the parent axis.
+    if (ip.norm() < 0.1)           // Is 'kp' the first active joint?
     {
-        dh.theta0 = 0.0;
+        dh.theta0 = 0.0;           // Rotation offset around the axis
         dh.U.linear().col(0) = ic;
     }
     else
     {
-        dh.theta0 = std::acos(ip.dot(ic));
+        dh.theta0 = std::acos(ip.dot(ic));  // Rotation offset around the axis
         dh.U.linear().col(0) = ip;
     }
 

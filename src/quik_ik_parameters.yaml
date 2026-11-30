@@ -1,4 +1,20 @@
 quik_ik:
+  dh_epsilon: {
+    type:          double,
+    default_value: 0.001,
+    description:   "Weight value for regularizing singular configuration, i.e. parallel adjacent joint axes, in computing DH parameters.",
+    validation: {
+      bounds<>: [0.0, 0.01]
+    }
+  }
+  dh_beta: {
+    type:          double,
+    default_value: 10000.0,
+    description:   "Weight value for regularizing singular configuration, i.e. parallel adjacent joint axes, in computing DH parameters.",
+    validation: {
+      bounds<>: [0.0, 100000.0]
+    }
+  }
   max_iterations: {
     type:          int,
     default_value: 200,
