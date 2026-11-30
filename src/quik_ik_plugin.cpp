@@ -13,7 +13,7 @@
 #include <moveit/robot_state/robot_state.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
-//#define DEBUG
+#define DEBUG
 
 namespace quik_ik
 {
