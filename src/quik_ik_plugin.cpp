@@ -519,27 +519,23 @@ QuikIKPlugin::computeDHParam(const Eigen::Vector3d& k,
     const auto t  = T.translation();    // Trans. from parent to child link
     const auto kc = T.linear() * k;     // Child axis w.r.t. parent joint frame
 
-  // Compute a distance from URDF origin to the foot of the link on the parent
-  // axis, x(0), as well as a distance between origins of URDF and DH
-  // on the child axis, x(1).
-    const auto c = kp.dot(kc);
-    const auto params = param_listener_->get_params();
-    const auto w = params.dh_epsilon
-                 * std::exp(-params.dh_beta*(1.0 - c)*(1.0 + c));
-    Matrix2d   A;
-    A << 1.0 + w, -c, -c, 1.0 + w;
-    Vector2d   b(kp.dot(t), -kc.dot(t));
-    const auto x = A.colPivHouseholderQr().solve(b);
-
-  // Compute DH translation offsets, d and mu, along parent and child axes.
+  // Compute DH rotation, alpha, around the link.
     dh_param_t dh;
-    dh.d  = x(0) - mu;             // Offset to the foot of the link
-    dh.mu = x(1);                  // Offset to the DH origin on the child axis
-
-  // Compute DH rotation offset, alpha, around the link.
     Vector3d   ic = kp.cross(kc);  // Child link vector in the parent frame
     auto       l  = ic.norm();     // Length of the child link
     dh.alpha = std::asin(l);       // Rotation offset around the link
+
+  // Compute a distance from URDF origin to the foot of the link on the parent
+  // axis, x(0), as well as a distance between origins of URDF and DH
+  // on the child axis, x(1).
+    const auto params = param_listener_->get_params();
+    double     w = (l < 0.01 ? params.dh_epsilon*std::exp(-params.dh_beta*l)
+                             : 0.0);
+    const auto c = kp.dot(kc);
+    Matrix2d   A;
+    A << 1.0 + w, -c, -c, 1.0 + w;
+    const Vector2d x = A.colPivHouseholderQr().solve(Vector2d( kp.dot(t),
+                                                              -kc.dot(t)));
 
   // If parent and child axes are almost parallel, recompute child link vector
   // and its length.
@@ -548,15 +544,19 @@ QuikIKPlugin::computeDHParam(const Eigen::Vector3d& k,
         ic = t - x(0)*kp + x(1)*kc;
         l  = ic.norm();
 
-        if (l < 0.0001)            // Is 't' parallel to 'ic'?
+        if (l < 0.0001)            // Is t' paralle to 'ic' ?
             throw std::runtime_error("Invalid link structure: two adjacent axes are colinear.");
     }
 
-  // Compute DH translation offset, a, along the link.
+  // Compute DH offset, a, along the link.
     ic /= l;                       // X-axis of DH frame
     dh.a = ic.dot(t);              // Offset to the child DH origin
 
-  // Compute DH rotation offset, theta0, around the parent axis.
+  // Compute DH offsets, d and mu, along parent and child axes.
+    dh.d  = x(0) - mu;             // Offset to the foot of the link
+    dh.mu = x(1);                  // Offset to the DH origin on the child axis
+
+  // Compute DH offset, theta0, around the parent axis.
     if (ip.norm() < 0.1)           // Is 'kp' the first active joint?
     {
         dh.theta0 = 0.0;           // Rotation offset around the axis
@@ -578,6 +578,7 @@ QuikIKPlugin::computeDHParam(const Eigen::Vector3d& k,
     std::cerr << "  kp=" << kp.transpose() << ", ip=" << ip.transpose()
               << ",\n  kc=" << kc.transpose() << ", ic="  <<  ic.transpose()
               << ",\n  t=" << t.transpose()
+              << ",\n  w=" << w << ", lambda=" << x(0) << ", mu=" << x(1)
               << std::endl;
 #endif
     return dh;
